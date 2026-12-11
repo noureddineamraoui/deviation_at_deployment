@@ -28,8 +28,12 @@ import re
 import sys
 from pathlib import Path
 
+import os
+import gc
+
 import numpy as np
 import pandas as pd
+from pandas.api.types import union_categoricals
 
 BEHAVIOURAL_STATES = {"ON", "OFF", "OPEN", "CLOSE", "PRESENT", "ABSENT"}
 
@@ -50,26 +54,64 @@ def sniff_sep(path):
     return ","
 
 
-def load_events(path):
+def rss_mb():
+    """Current resident memory of this process, in MB (Linux only; 0 elsewhere)."""
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1e6
+    except Exception:
+        return 0.0
+
+
+def _compact(chunk):
+    """Turn one chunk of raw string columns into compact columns (~12 bytes a row)."""
+    ts = pd.to_datetime(chunk["date"] + " " + chunk["time"], errors="coerce", format="ISO8601")
+    out = pd.DataFrame({
+        "ts": ts,
+        "sensor": chunk["sensor"].astype("category"),
+        "state": chunk["state"].str.strip().str.upper().astype("category"),
+        "label": chunk["label"].astype("category"),
+    })
+    return out
+
+
+def _concat_cat(frames, col):
+    return union_categoricals([f[col].values for f in frames], ignore_order=True)
+
+
+def load_events(path, chunksize=1_000_000):
+    """Read an event file in chunks so peak memory stays bounded whatever its size.
+
+    Only the first four fields and the first extra field (a label, if any) are kept.
+    """
     sep = sniff_sep(path)
-    names = ["date", "time", "sensor", "state", "x1", "x2", "x3"]
-    df = pd.read_csv(path, sep=sep, header=None, names=names, dtype=str,
-                     engine="c" if sep == "," else "c", skip_blank_lines=True,
-                     on_bad_lines="warn")
-    n_raw = len(df)
-    df["ts"] = pd.to_datetime(df["date"] + " " + df["time"], errors="coerce")
+    names = ["date", "time", "sensor", "state", "label", "x2", "x3", "x4"]
+    reader = pd.read_csv(path, sep=sep, header=None, names=names,
+                         dtype=str, engine="c", skip_blank_lines=True,
+                         on_bad_lines="skip", chunksize=chunksize)
+    frames, n_raw = [], 0
+    for chunk in reader:
+        n_raw += len(chunk)
+        frames.append(_compact(chunk))
+        del chunk
+    if not frames:
+        df = pd.DataFrame({"ts": pd.Series([], dtype="datetime64[ns]"), "sensor": [], "state": [], "label": []})
+    else:
+        df = pd.DataFrame({
+            "ts": pd.concat([f["ts"] for f in frames], ignore_index=True),
+            "sensor": _concat_cat(frames, "sensor"),
+            "state": _concat_cat(frames, "state"),
+            "label": _concat_cat(frames, "label"),
+        })
+    del frames
     n_unparsed = int(df["ts"].isna().sum())
-    df = df.dropna(subset=["ts"])
-    df["state"] = df["state"].str.strip().str.upper()
-    df = df.drop(columns=["date", "time"])
+    df = df.dropna(subset=["ts"]).reset_index(drop=True)
     df["behavioural"] = df["state"].isin(BEHAVIOURAL_STATES)
-    label_col = None
-    for c in ("x1", "x2", "x3"):
-        if df[c].notna().any():
-            label_col = c
-            break
+    has_label = bool(df["label"].notna().any())
+    if not has_label:
+        df = df.drop(columns=["label"])
     meta = {"sep": "comma" if sep == "," else "whitespace", "rows_raw": n_raw,
-            "rows_unparsed_ts": n_unparsed, "extra_column": label_col}
+            "rows_unparsed_ts": n_unparsed, "extra_column": "label" if has_label else None}
     return df, meta
 
 
@@ -92,13 +134,14 @@ def day_quality(df, a):
 
     b["day"] = b["ts"].dt.normalize()
     b["hour"] = b["ts"].dt.hour
+    b["night"] = b["hour"] < 6
     b["iso"] = iso_event
     g = b.groupby("day")
     out = pd.DataFrame({
         "n_events": g.size(),
         "n_sensors": g["sensor"].nunique(),
         "active_hours": g["hour"].nunique(),
-        "night_events_00_06": g["hour"].apply(lambda h: int((h < 6).sum())),
+        "night_events_00_06": g["night"].sum(),
         "isolated_pair_frac": g["iso"].mean(),
     })
     full = pd.date_range(out.index.min(), out.index.max(), freq="D")
@@ -183,7 +226,7 @@ def sensor_inventory(home, df):
     b = df[df["behavioural"]]
     if b.empty:
         return pd.DataFrame()
-    g = b.groupby("sensor")["ts"]
+    g = b.groupby("sensor", observed=True)["ts"]
     inv = pd.DataFrame({"first_seen": g.min(), "last_seen": g.max(), "n_events": g.size()}).reset_index()
     inv.insert(0, "home", home)
     t0, t1 = b["ts"].min(), b["ts"].max()
@@ -230,6 +273,9 @@ def audit_one(h, f, a, floorplans, labeled, per_home):
         dq.insert(0, "home", h)
     ls = label_summary(h, labeled.get(h.lower()))
     inv = sensor_inventory(h, df)
+    n_rows = len(df)
+    del df
+    gc.collect()
     # write the parts first, the summary last: a home counts as done only once its summary exists
     dq.to_csv(per_home / f"{h}.days.csv", index=False)
     gap_rows.to_csv(per_home / f"{h}.gaps.csv", index=False)
@@ -316,6 +362,7 @@ def main(argv=None):
             try:
                 audit_one(h, f, a, floorplans, labeled, per_home)
                 n_done += 1
+                print(f"   done; memory now {rss_mb():.0f} MB", flush=True)
             except Exception as e:
                 if is_mount_error(e):
                     raise MountLost(f"{h}: {e!r}") from e
