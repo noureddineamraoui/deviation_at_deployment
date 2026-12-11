@@ -1,0 +1,22 @@
+{
+ "frozen": "2026-12-11",
+ "source_audit": "cohort audit of 189 homes (min_events_day=50, min_active_hours=6, max_iso_frac=0.5)",
+ "residents": "single-resident per Zenodo 15708568 home table",
+ "duplicate_ids_dropped": {
+  "ihs107": "rw101",
+  "ihs108": "rw106",
+  "ihs114": "rw105",
+  "tm001": "ihs84",
+  "tm002": "ihs85"
+ },
+ "window": "longest stretch with no sensor-layout change, valid days with gaps of at most 3 invalid days (masked)",
+ "min_window_valid_days": 84,
+ "split_fractions_of_valid_days": [
+  0.6,
+  0.2,
+  0.2
+ ],
+ "embargo_calendar_days": 7,
+ "xhome_folds": "5 folds, homes dealt round-robin within family after a shuffle with seed 20261211",
+ "n_homes": 48
+}
