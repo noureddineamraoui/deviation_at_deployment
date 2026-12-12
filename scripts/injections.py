@@ -129,12 +129,30 @@ def _bouts(secs, rooms, gap=300):
 
 
 # ---------------------------------------------------------------- the families
-def shift_block(day_df, minutes, start_h=5, end_h=12):
+def morning_onset(secs, lo_h=3, hi_h=12):
+    """Seconds after midnight of the first event after the day's longest quiet gap that ends
+    between 03:00 and 12:00 (the resident getting up). NaN if there is no such gap."""
+    secs = np.sort(np.asarray(secs, float))
+    if len(secs) < 2:
+        return np.nan
+    gap = np.diff(secs); end = secs[1:]
+    ok = (end >= lo_h * 3600) & (end < hi_h * 3600)
+    if not ok.any():
+        return np.nan
+    k = np.argmax(np.where(ok, gap, -1))
+    return end[k]
+
+
+def shift_block(day_df, minutes, end_h=12):
+    """Delay everything from the morning onset up to 12:00 by `minutes` (v3; v2 used 05:00-12:00)."""
     s = _secs(day_df)
+    on = morning_onset(s)
+    if np.isnan(on):
+        return day_df, False
     s2 = s.copy()
-    blk = (s >= start_h * 3600) & (s < end_h * 3600)
+    blk = (s >= on) & (s < end_h * 3600)
     s2[blk] += minutes * 60
-    return _rebuild(day_df["ts"].iloc[0].normalize(), s2, day_df["sensor"].values, day_df["state"].values)
+    return _rebuild(day_df["ts"].iloc[0].normalize(), s2, day_df["sensor"].values, day_df["state"].values), True
 
 
 def inject_day(day_df, family, mag, variant, rng, ctx):
@@ -149,7 +167,7 @@ def inject_day(day_df, family, mag, variant, rng, ctx):
     rooms = rooms_of(sens)
 
     if family in ("timing_shift", "drift"):
-        return shift_block(day_df, mag), True
+        return shift_block(day_df, mag)
 
     if family == "spatial":
         n = max(1, int(round(mag * n0)))
@@ -269,8 +287,7 @@ def home_scales(train_days, ctx):
     first, room_min, night_min = [], [], []
     for d, df in train_days.items():
         s = _secs(df)
-        a = s[s >= 4 * 3600]
-        first.append(a.min() / 60 if len(a) else np.nan)
+        first.append(morning_onset(s) / 60)
         rooms = rooms_of(df["sensor"].to_numpy())
         room_min.append(len(np.unique((s[rooms == ctx.target_room] // 60).astype(int))))
         night_min.append(len(np.unique((s[s < 6 * 3600] // 60).astype(int))))
