@@ -55,6 +55,13 @@ def sensor_room(name):
     return m.group(1) + (m.group(2) or "")
 
 
+def rooms_of(sensors):
+    """Vectorised sensor_room for an array of sensor names."""
+    ser = pd.Series(np.asarray(sensors, object))
+    u = ser.unique()
+    return ser.map(dict(zip(u, (sensor_room(x) for x in u)))).to_numpy(object)
+
+
 # ---------------------------------------------------------------- per-home context
 class HomeContext:
     """What the injections need to know about a home, learned from TRAIN days only."""
@@ -99,7 +106,7 @@ def _remove_random(secs, sens, stat, n, rng, protect=None):
 
 def _add_copies(secs, sens, stat, n, rng, exclude_rooms=(), window=(6 * 3600, 22 * 3600)):
     """Add n copies of random existing daytime events from other rooms, jittered by up to 60 s."""
-    rooms = np.array([sensor_room(s) for s in sens])
+    rooms = rooms_of(sens)
     pool = np.where((secs >= window[0]) & (secs < window[1]) & ~np.isin(rooms, list(exclude_rooms)))[0]
     if n <= 0 or len(pool) == 0:
         return secs, sens, stat
@@ -139,7 +146,7 @@ def inject_day(day_df, family, mag, variant, rng, ctx):
     sens = day_df["sensor"].to_numpy(object)
     stat = day_df["state"].to_numpy(object)
     n0 = len(s)
-    rooms = np.array([sensor_room(x) for x in sens])
+    rooms = rooms_of(sens)
 
     if family in ("timing_shift", "drift"):
         return shift_block(day_df, mag), True
@@ -243,3 +250,37 @@ def inject_split(days, valid_days, family, mag_idx, variant, rng, ctx,
             labels[d] = 1
             done += 1
     return new, labels
+
+
+# ---------------------------------------------------------------- v2: magnitudes in each home's own units
+MULT = [1, 2, 3]          # small, medium, large = 1, 2, 3 x the home's robust day-to-day spread
+
+
+def _robust_sd(x):
+    x = np.asarray(x, float); x = x[~np.isnan(x)]
+    if len(x) < 3:
+        return np.nan
+    mad = np.median(np.abs(x - np.median(x))) * 1.4826
+    return mad if mad > 0 else np.std(x)
+
+
+def home_scales(train_days, ctx):
+    """Day-to-day spread of the quantities each family changes, from TRAIN days only (minutes)."""
+    first, room_min, night_min = [], [], []
+    for d, df in train_days.items():
+        s = _secs(df)
+        a = s[s >= 4 * 3600]
+        first.append(a.min() / 60 if len(a) else np.nan)
+        rooms = rooms_of(df["sensor"].to_numpy())
+        room_min.append(len(np.unique((s[rooms == ctx.target_room] // 60).astype(int))))
+        night_min.append(len(np.unique((s[s < 6 * 3600] // 60).astype(int))))
+    return {"timing": float(np.clip(_robust_sd(first), 15, 180)),
+            "duration": float(np.clip(_robust_sd(room_min), 10, 180)),
+            "night": float(np.clip(_robust_sd(night_min), 5, 120))}
+
+
+def magnitude(family, mi, scales):
+    if family in ("omission", "spatial"):
+        return MAGS[family][mi]                       # already relative to the day
+    key = {"timing_shift": "timing", "drift": "timing", "duration": "duration", "night": "night"}[family]
+    return MULT[mi] * scales[key]
